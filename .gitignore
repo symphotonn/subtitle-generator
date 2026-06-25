@@ -1,0 +1,29 @@
+# Virtual environment
+venv/
+.venv/
+env/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Downloaded media & generated transcripts
+downloads/
+*.srt
+*.txt
+*.mp4
+*.mkv
+*.webm
+*.mov
+*.avi
+*.mp3
+*.wav
+*.m4a
+*.flac
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
