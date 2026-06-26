@@ -40,6 +40,17 @@ AUDIO_EXTS = {".mp3", ".wav", ".m4a", ".flac", ".ogg", ".opus", ".aac"}
 MEDIA_EXTS = VIDEO_EXTS | AUDIO_EXTS
 
 
+class CancelledError(Exception):
+    """Raised through a control callback to abort an in-progress job."""
+
+
+def _run_control(control):
+    """Invoke a control callback if provided. It may block (to pause) or raise
+    CancelledError (to abort)."""
+    if control is not None:
+        control()
+
+
 def is_url(s: str) -> bool:
     try:
         p = urlparse(s)
@@ -70,8 +81,11 @@ def generate_txt(segments) -> str:
     return "\n".join(seg.text.strip() for seg in segments)
 
 
-def download(url: str, output_dir: Path, audio_only: bool, cookies_browser: str | None, cookies_file: str | None = None) -> Path:
-    """Download a video/audio from a URL. Returns the downloaded file path."""
+def download(url: str, output_dir: Path, audio_only: bool, cookies_browser: str | None, cookies_file: str | None = None, control=None) -> Path:
+    """Download a video/audio from a URL. Returns the downloaded file path.
+
+    `control`, if given, is a no-arg callable checked during download; it may
+    block (to pause) or raise CancelledError (to abort the download)."""
     output_dir.mkdir(parents=True, exist_ok=True)
 
     outtmpl = str(output_dir / "%(title)s.%(ext)s")
@@ -81,6 +95,8 @@ def download(url: str, output_dir: Path, audio_only: bool, cookies_browser: str 
         "quiet": False,
         "no_warnings": False,
     }
+    if control is not None:
+        ydl_opts["progress_hooks"] = [lambda d: _run_control(control)]
     if audio_only:
         ydl_opts.update({
             "format": "bestaudio/best",
@@ -114,8 +130,11 @@ def download(url: str, output_dir: Path, audio_only: bool, cookies_browser: str 
         return result
 
 
-def transcribe(media_path: Path, model: WhisperModel, language: str | None) -> list:
-    """Transcribe a media file, showing a progress bar."""
+def transcribe(media_path: Path, model: WhisperModel, language: str | None, control=None) -> list:
+    """Transcribe a media file, showing a progress bar.
+
+    `control`, if given, is a no-arg callable checked before each segment; it
+    may block (to pause) or raise CancelledError (to abort transcription)."""
     print(f"Transcribing: {media_path}")
     try:
         audio = decode_audio(str(media_path), sampling_rate=16000)
@@ -137,6 +156,7 @@ def transcribe(media_path: Path, model: WhisperModel, language: str | None) -> l
 
     result = []
     for seg in segments_gen:
+        _run_control(control)
         result.append(seg)
         if duration:
             pct = min(100, int(seg.end / duration * 100))

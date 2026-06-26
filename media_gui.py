@@ -5,7 +5,9 @@ GUI for media downloader + transcriber.
 
 import os
 import sys
+import subprocess
 import threading
+import time
 import queue
 from pathlib import Path
 from tkinter import filedialog, messagebox
@@ -47,6 +49,10 @@ class App(ctk.CTk):
         self.log_queue = queue.Queue()
         self.worker_thread = None
         self.items = []
+
+        # Process control: pause_event set => paused; cancel_event set => abort.
+        self.pause_event = threading.Event()
+        self.cancel_event = threading.Event()
 
         self._build_ui()
         self._poll_log()
@@ -173,9 +179,24 @@ class App(ctk.CTk):
         action.grid_columnconfigure(0, weight=1)
         self.status_label = ctk.CTkLabel(action, text="Ready.", text_color="gray")
         self.status_label.grid(row=0, column=0, sticky="w")
+
+        self.open_folder_btn = ctk.CTkButton(action, text="Open Output Folder", width=150, height=36,
+                                             fg_color="#3a3a3a", hover_color="#2a2a2a", command=self._open_output)
+        self.open_folder_btn.grid(row=0, column=1, sticky="e", padx=(0, 8))
+
+        self.pause_btn = ctk.CTkButton(action, text="Pause", width=100, height=36,
+                                       fg_color="#8a6a2a", hover_color="#6a4a1a",
+                                       state="disabled", command=self._toggle_pause)
+        self.pause_btn.grid(row=0, column=2, sticky="e", padx=(0, 8))
+
+        self.cancel_btn = ctk.CTkButton(action, text="Cancel", width=100, height=36,
+                                        fg_color="#8a2a2a", hover_color="#6a1a1a",
+                                        state="disabled", command=self._cancel)
+        self.cancel_btn.grid(row=0, column=3, sticky="e", padx=(0, 8))
+
         self.start_btn = ctk.CTkButton(action, text="Start", width=140, height=36,
                                         font=ctk.CTkFont(size=14, weight="bold"), command=self._start)
-        self.start_btn.grid(row=0, column=1, sticky="e")
+        self.start_btn.grid(row=0, column=4, sticky="e")
 
     # --- Actions ---
     def _add_url(self):
@@ -205,6 +226,53 @@ class App(ctk.CTk):
     def _clear_items(self):
         self.items.clear()
         self._refresh_items()
+
+    def _open_output(self):
+        out_dir = self.output_var.get().strip() or DEFAULT_OUTPUT
+        path = Path(out_dir)
+        try:
+            path.mkdir(parents=True, exist_ok=True)
+            if sys.platform.startswith("win"):
+                os.startfile(str(path))  # type: ignore[attr-defined]
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", str(path)])
+            else:
+                subprocess.Popen(["xdg-open", str(path)])
+        except Exception as e:
+            messagebox.showerror("Couldn't open folder", f"{path}\n\n{e}")
+
+    def _toggle_pause(self):
+        if not (self.worker_thread and self.worker_thread.is_alive()):
+            return
+        if self.pause_event.is_set():
+            self.pause_event.clear()
+            self.pause_btn.configure(text="Pause")
+            self.status_label.configure(text="Running...", text_color="orange")
+            self.progress.start()
+        else:
+            self.pause_event.set()
+            self.pause_btn.configure(text="Resume")
+            self.status_label.configure(text="Paused.", text_color="gray")
+            self.progress.stop()
+
+    def _cancel(self):
+        if not (self.worker_thread and self.worker_thread.is_alive()):
+            return
+        self.cancel_event.set()
+        self.pause_event.clear()  # unblock a paused worker so it can see the cancel
+        self.cancel_btn.configure(state="disabled")
+        self.pause_btn.configure(state="disabled")
+        self.status_label.configure(text="Cancelling...", text_color="red")
+
+    def _control_check(self):
+        """Called from the worker thread between steps: blocks while paused and
+        raises CancelledError when cancellation is requested."""
+        if self.cancel_event.is_set():
+            raise core.CancelledError()
+        while self.pause_event.is_set():
+            if self.cancel_event.is_set():
+                raise core.CancelledError()
+            time.sleep(0.1)
 
     def _pick_output_dir(self):
         folder = filedialog.askdirectory(title="Select output folder", initialdir=self.output_var.get())
@@ -257,7 +325,12 @@ class App(ctk.CTk):
             messagebox.showwarning("Nothing to do", "Add at least one URL, file, or folder.")
             return
 
+        self.pause_event.clear()
+        self.cancel_event.clear()
+
         self.start_btn.configure(state="disabled", text="Running...")
+        self.pause_btn.configure(state="normal", text="Pause")
+        self.cancel_btn.configure(state="normal")
         self.status_label.configure(text="Running...", text_color="orange")
         self.progress.configure(mode="indeterminate")
         self.progress.start()
@@ -276,6 +349,9 @@ class App(ctk.CTk):
             self._do_work()
             self.log_queue.put("\n\n=== All done! ===\n")
             self.after(0, lambda: self.status_label.configure(text="Done.", text_color="green"))
+        except core.CancelledError:
+            self.log_queue.put("\n\n=== Cancelled. ===\n")
+            self.after(0, lambda: self.status_label.configure(text="Cancelled.", text_color="red"))
         except Exception as e:
             self.log_queue.put(f"\nERROR: {e}\n")
             self.after(0, lambda: self.status_label.configure(text=f"Error: {e}", text_color="red"))
@@ -295,11 +371,14 @@ class App(ctk.CTk):
         lang = None if self.lang_var.get() == "auto" else self.lang_var.get()
 
         for item in self.items:
+            self._control_check()
             if core.is_url(item):
                 try:
-                    downloaded = core.download(item, out_dir, self.audio_only_var.get(), cookies_browser, cookies_file)
+                    downloaded = core.download(item, out_dir, self.audio_only_var.get(), cookies_browser, cookies_file, control=self._control_check)
                     if not self.no_transcribe_var.get():
                         files_to_transcribe.append(downloaded)
+                except core.CancelledError:
+                    raise
                 except Exception as e:
                     print(f"Download failed for {item}: {e}")
             else:
@@ -323,9 +402,12 @@ class App(ctk.CTk):
         model = WhisperModel(self.model_var.get(), device=device, compute_type=compute_type)
 
         for media_path in files_to_transcribe:
+            self._control_check()
             target_dir = media_path.parent
             try:
-                segments = core.transcribe(media_path, model, lang)
+                segments = core.transcribe(media_path, model, lang, control=self._control_check)
+            except core.CancelledError:
+                raise
             except Exception as e:
                 print(f"Transcription failed for {media_path}: {e}")
                 continue
@@ -352,6 +434,10 @@ class App(ctk.CTk):
         self.progress.configure(mode="determinate")
         self.progress.set(1)
         self.start_btn.configure(state="normal", text="Start")
+        self.pause_btn.configure(state="disabled", text="Pause")
+        self.cancel_btn.configure(state="disabled")
+        self.pause_event.clear()
+        self.cancel_event.clear()
 
 
 def main():
